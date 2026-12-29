@@ -240,7 +240,11 @@ const IMPORT_NODE_TYPES = new Set([
 function extractImportsSummary(
   root: SyntaxNode,
   source: string
-): { summary: string; span?: { startIndex: number; endIndex: number } } {
+): {
+  summary: string;
+  importedTokens: string[];
+  span?: { startIndex: number; endIndex: number };
+} {
   const importNodes: SyntaxNode[] = [];
   for (const child of root.namedChildren) {
     if (IMPORT_NODE_TYPES.has(child.type)) {
@@ -249,7 +253,27 @@ function extractImportsSummary(
   }
 
   if (importNodes.length === 0) {
-    return { summary: '' };
+    return { summary: '', importedTokens: [] };
+  }
+
+  const importedTokenSet = new Set<string>();
+  for (const imp of importNodes) {
+    const rawImp = source.slice(imp.startIndex, imp.endIndex);
+    const words = rawImp.match(/[A-Za-z0-9_]+/g) ?? [];
+    for (const w of words) {
+      const lw = w.toLowerCase();
+      if (
+        lw.length >= 2 &&
+        lw !== 'import' &&
+        lw !== 'from' &&
+        lw !== 'use' &&
+        lw !== 'as' &&
+        lw !== 'static' &&
+        lw !== 'type'
+      ) {
+        importedTokenSet.add(lw);
+      }
+    }
   }
 
   const startIndex = importNodes[0].startIndex;
@@ -276,7 +300,11 @@ function extractImportsSummary(
     .slice(0, 6)
     .join(', ')}${more}]`;
 
-  return { summary, span: { startIndex, endIndex } };
+  return {
+    summary,
+    importedTokens: Array.from(importedTokenSet),
+    span: { startIndex, endIndex },
+  };
 }
 
 function normalizeHeaderSignature(headerSlice: string, docComment: string): string {
@@ -302,6 +330,43 @@ function extractFirstLinePythonDocstring(bodyNode: SyntaxNode | null): string {
     .split(/\r?\n/)[0]
     ?.trim();
   return raw ? `# Doc: ${raw.slice(0, 140)}` : '';
+}
+
+function extractModuleDocSummary(
+  root: SyntaxNode,
+  language: SupportedLanguage
+): string | undefined {
+  if (language === 'python') {
+    const firstNamed = root.namedChildren.find((c) => c.type !== 'comment');
+    if (firstNamed && firstNamed.type === 'expression_statement') {
+      const strNode = firstNamed.firstNamedChild;
+      if (strNode && strNode.type === 'string') {
+        const line = strNode.text
+          .replace(/^[rRuUbBfF]*("""|'''|"|')|("""|'''|"|')$/g, '')
+          .trim()
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => l.length > 0);
+        if (line && !/copyright|license/i.test(line)) {
+          return line.length > 140 ? `${line.slice(0, 137)}...` : line;
+        }
+      }
+    }
+  }
+  const firstChild = root.firstNamedChild;
+  if (firstChild && COMMENT_NODE_TYPES.has(firstChild.type) && firstChild.startPosition.row <= 2) {
+    const raw = firstChild.text.trim();
+    if (!/copyright|licensed under|apache license|mit license|spdx-license/i.test(raw)) {
+      const firstLine = raw
+        .split(/\r?\n/)
+        .map((l) => l.replace(/^(\/\*\*?|\*\/|\*|\/\/|#)\s?/, '').trim())
+        .find((l) => l.length > 4);
+      if (firstLine) {
+        return firstLine.length > 140 ? `${firstLine.slice(0, 137)}...` : firstLine;
+      }
+    }
+  }
+  return undefined;
 }
 
 interface RawExtractedSymbol {
@@ -586,6 +651,24 @@ function collectSymbolsFromAst(
         }
       }
     }
+      // 8. Python top-level `if __name__ == "__main__":` entrypoint block (for scripts without `def main`)
+    if (
+      language === 'python' &&
+      t === 'if_statement' &&
+      !results.some((r) => r.name === 'main')
+    ) {
+      const cond = inner.childForFieldName('condition');
+      const cons = inner.childForFieldName('consequence');
+      if (cond && cond.text.includes('__name__') && cond.text.includes('__main__')) {
+        pushSymbol({
+          kind: 'function',
+          name: '__main__',
+          outerNode: outer,
+          bodyNode: cons,
+          docComment: '',
+        });
+      }
+    }
   }
 
   return results;
@@ -609,7 +692,12 @@ export async function parseSourceFile(options: {
 
   try {
     const root = tree.rootNode;
-    const { summary: importsSummary, span: importSpan } = extractImportsSummary(root, source);
+    const moduleDoc = extractModuleDocSummary(root, language);
+    const {
+      summary: importsSummary,
+      importedTokens,
+      span: importSpan,
+    } = extractImportsSummary(root, source);
     const rawExtracted = collectSymbolsFromAst(root, language);
     const symbols: CodeSymbolNode[] = [];
 
@@ -681,7 +769,9 @@ export async function parseSourceFile(options: {
       mtimeMs,
       source,
       rawTokens: estimateTokens(source),
+      moduleDoc,
       importsSummary,
+      importedTokens,
       importSpan,
       symbols,
     };

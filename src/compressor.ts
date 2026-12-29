@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -16,25 +17,97 @@ import {
 } from './graph/pprPacker.js';
 import { estimateTokens } from './utils/tokenizer.js';
 
-const SKIP_DIRS = new Set([
+/**
+ * Universal non-source subdirectories (third-party packages, virtualenvs, build outputs,
+ * ML experiment/artifact dumps, logs, caches) pruned automatically when crawling a workspace.
+ */
+const SKIP_SUBDIRS_LOWER = new Set([
+  // JS / TS / Web / General build
   'node_modules',
-  '.git',
+  'bower_components',
+  'jspm_packages',
   'dist',
   'build',
   'target',
   'out',
-  '.next',
-  '.nuxt',
-  '.turbo',
-  '.idea',
-  '.vscode',
-  '__pycache__',
-  '.venv',
-  'venv',
-  '.ctxgraph',
   'vendor',
-  '.gradle',
+  'third_party',
+  'third-party',
+  '3rdparty',
+  'external',
   'coverage',
+  'htmlcov',
+  'pods',
+  'deriveddata',
+  // Python virtualenvs & wheel/site-packages
+  'venv',
+  'env',
+  'virtualenv',
+  'envs',
+  'conda-meta',
+  'site-packages',
+  'dist-packages',
+  '__pycache__',
+  '__pypackages__',
+  'eggs',
+  'wheels',
+  'wheelhouse',
+  // ML / Data / Experiment / Runtime output dumps
+  'outputs',
+  'output',
+  'artifacts',
+  'checkpoints',
+  'checkpoint',
+  'ckpt',
+  'ckpts',
+  'logs',
+  'log',
+  'runs',
+  'wandb',
+  'mlruns',
+  'tensorboard',
+  'tmp',
+  'temp',
+  'cache',
+  'work',
+  'backups',
+  'backup',
+]);
+
+const TIER0_PRIMARY_SOURCE_DIRS = new Set([
+  'src',
+  'scripts',
+  'app',
+  'lib',
+  'pkg',
+  'core',
+  'cmd',
+  'internal',
+  'packages',
+  'modules',
+  'server',
+  'client',
+  'api',
+  'services',
+  'domain',
+]);
+
+const TIER2_SECONDARY_DIRS = new Set([
+  'tests',
+  'test',
+  '__tests__',
+  'spec',
+  'examples',
+  'example',
+  'samples',
+  'demo',
+  'benchmarks',
+  'bench',
+  'docs',
+  'doc',
+  'project',
+  'handoff',
+  'manifests',
 ]);
 
 const MAX_FILE_BYTES = 512 * 1024; // 512 KB
@@ -45,6 +118,111 @@ export interface WorkspaceFileEntry {
   mtimeMs: number;
 }
 
+/**
+ * Lightweight `.gitignore` directory/path rule compiler for pruning ignored folders.
+ */
+function loadGitignoreMatchers(dirPath: string, relBasePrefix: string): RegExp[] {
+  const giPath = path.join(dirPath, '.gitignore');
+  if (!fs.existsSync(giPath)) return [];
+
+  let content: string;
+  try {
+    content = fs.readFileSync(giPath, 'utf8');
+  } catch {
+    return [];
+  }
+
+  const regexes: RegExp[] = [];
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith('!')) continue;
+
+    let pat = line.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (!pat) continue;
+
+    const anchored = pat.startsWith('/');
+    if (anchored) pat = pat.slice(1);
+
+    const escaped = pat
+      .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+      .replace(/\*\*/g, '.*')
+      .replace(/\*/g, '[^/]*')
+      .replace(/\?/g, '[^/]');
+
+    const basePrefix = relBasePrefix ? `${relBasePrefix.replace(/[.+^${}()|[\]\\]/g, '\\$&')}/` : '';
+    const hasSlash = pat.includes('/');
+
+    if (anchored || hasSlash) {
+      regexes.push(new RegExp(`^${basePrefix}${escaped}(?:/|$)`, 'i'));
+    } else {
+      regexes.push(new RegExp(`(?:^|/)${escaped}(?:/|$)`, 'i'));
+    }
+  }
+
+  return regexes;
+}
+
+/**
+ * O(1) multi-signal detector that identifies hidden folders, custom-named Python virtualenvs
+ * (e.g. `paddle_env`, Conda envs, `pyvenv.cfg`, `Lib/site-packages`), HuggingFace weight dumps,
+ * and build/output artifact directories before descending into them.
+ */
+function isVendoredOrArtifactSubdir(dirName: string, fullPath: string): boolean {
+  if (dirName.startsWith('.')) return true;
+
+  const lower = dirName.toLowerCase();
+  if (SKIP_SUBDIRS_LOWER.has(lower)) return true;
+
+  if (
+    /(?:_|-)(?:env|venv|virtualenv|cache|bak|backup)$/i.test(dirName) ||
+    /\.egg-info$/i.test(dirName) ||
+    /^cmake-build-/i.test(dirName)
+  ) {
+    return true;
+  }
+
+  // Structural probe 1: Python virtualenv / Conda environment root regardless of folder name
+  if (
+    fs.existsSync(path.join(fullPath, 'pyvenv.cfg')) ||
+    fs.existsSync(path.join(fullPath, 'conda-meta')) ||
+    fs.existsSync(path.join(fullPath, 'Lib', 'site-packages')) ||
+    fs.existsSync(path.join(fullPath, 'lib', 'site-packages'))
+  ) {
+    return true;
+  }
+
+  // Structural probe 2: Downloaded model checkpoint / HuggingFace weight snapshot directory
+  if (
+    fs.existsSync(path.join(fullPath, 'model.safetensors')) ||
+    fs.existsSync(path.join(fullPath, 'model.safetensors.index.json')) ||
+    fs.existsSync(path.join(fullPath, 'pytorch_model.bin')) ||
+    fs.existsSync(path.join(fullPath, 'pytorch_model.bin.index.json'))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function computeDirectoryTier(relDir: string): number {
+  const firstSeg = relDir.split('/')[0]?.toLowerCase() ?? '';
+  if (TIER0_PRIMARY_SOURCE_DIRS.has(firstSeg)) return 0;
+  if (TIER2_SECONDARY_DIRS.has(firstSeg)) return 2;
+  return 1;
+}
+
+interface QueuedDir {
+  absDir: string;
+  relDir: string;
+  depth: number;
+  tier: number;
+}
+
+/**
+ * Priority-tiered Breadth-First Search (BFS) source crawler:
+ * Indexes canonical first-party directories (`src/`, `scripts/`, `app/`, `lib/`, `pkg/`) and shallow
+ * files FIRST so large peripheral directories can never starve core project code.
+ */
 export function collectWorkspaceSourceFiles(
   rootDir: string,
   maxFiles = 2500
@@ -64,54 +242,100 @@ export function collectWorkspaceSourceFiles(
     return entries;
   }
 
-  const stack: string[] = [absRoot];
-  while (stack.length > 0 && entries.length < maxFiles) {
-    const currentDir = stack.pop()!;
+  const gitignoreRules: RegExp[] = loadGitignoreMatchers(absRoot, '');
+  const queue: QueuedDir[] = [{ absDir: absRoot, relDir: '', depth: 0, tier: 0 }];
+
+  while (queue.length > 0 && entries.length < maxFiles) {
+    // Pop highest-priority (lowest tier, then shallowest depth, then alphabetical) directory
+    queue.sort(
+      (a, b) =>
+        a.tier - b.tier ||
+        a.depth - b.depth ||
+        a.relDir.localeCompare(b.relDir)
+    );
+    const current = queue.shift()!;
+
+    if (current.depth > 0) {
+      const nestedRules = loadGitignoreMatchers(current.absDir, current.relDir);
+      if (nestedRules.length > 0) {
+        gitignoreRules.push(...nestedRules);
+      }
+    }
+
     let dirEntries: fs.Dirent[];
     try {
-      dirEntries = fs.readdirSync(currentDir, { withFileTypes: true });
+      dirEntries = fs.readdirSync(current.absDir, { withFileTypes: true });
     } catch {
       continue;
     }
 
-    // Sort reverse so `.pop()` visits directories in deterministic alphabetical order
-    dirEntries.sort((a, b) => b.name.localeCompare(a.name));
+    dirEntries.sort((a, b) => a.name.localeCompare(b.name));
 
+    // Collect files in current directory first (BFS property)
     for (const dirent of dirEntries) {
-      if (dirent.name.startsWith('.') && SKIP_DIRS.has(dirent.name)) continue;
-      if (SKIP_DIRS.has(dirent.name)) continue;
+      if (!dirent.isFile()) continue;
+      if (dirent.name.startsWith('.')) continue;
 
-      const fullPath = path.join(currentDir, dirent.name);
-      if (dirent.isDirectory()) {
-        stack.push(fullPath);
-      } else if (dirent.isFile()) {
-        const lang = detectLanguageFromPath(dirent.name);
-        if (!lang) continue;
+      const lang = detectLanguageFromPath(dirent.name);
+      if (!lang) continue;
 
-        let st: fs.Stats;
-        try {
-          st = fs.statSync(fullPath);
-        } catch {
-          continue;
-        }
-        if (st.size === 0 || st.size > MAX_FILE_BYTES) continue;
+      const fullPath = path.join(current.absDir, dirent.name);
+      const relPath = current.relDir
+        ? `${current.relDir}/${dirent.name}`
+        : dirent.name;
 
-        const relPath = path.relative(absRoot, fullPath).replace(/\\/g, '/');
-        entries.push({
-          absPath: fullPath,
-          relPath,
-          mtimeMs: st.mtimeMs,
-        });
-        if (entries.length >= maxFiles) break;
+      if (gitignoreRules.some((re) => re.test(relPath))) continue;
+
+      let st: fs.Stats;
+      try {
+        st = fs.statSync(fullPath);
+      } catch {
+        continue;
       }
+      if (st.size === 0 || st.size > MAX_FILE_BYTES) continue;
+
+      entries.push({
+        absPath: fullPath,
+        relPath,
+        mtimeMs: st.mtimeMs,
+      });
+      if (entries.length >= maxFiles) break;
+    }
+
+    if (entries.length >= maxFiles) break;
+
+    // Enqueue valid child directories
+    for (const dirent of dirEntries) {
+      if (!dirent.isDirectory()) continue;
+
+      const fullSubDir = path.join(current.absDir, dirent.name);
+      if (isVendoredOrArtifactSubdir(dirent.name, fullSubDir)) continue;
+
+      const relSubDir = current.relDir
+        ? `${current.relDir}/${dirent.name}`
+        : dirent.name;
+
+      if (gitignoreRules.some((re) => re.test(relSubDir))) continue;
+
+      queue.push({
+        absDir: fullSubDir,
+        relDir: relSubDir,
+        depth: current.depth + 1,
+        tier: computeDirectoryTier(relSubDir),
+      });
     }
   }
 
   return entries;
 }
 
+interface CachedParsedEntry {
+  record: ParsedFileRecord;
+  contentHash: string;
+}
+
 export class WorkspaceCompressor {
-  private fileCache = new Map<string, ParsedFileRecord>();
+  private fileCache = new Map<string, CachedParsedEntry>();
   private graphCache = new Map<
     string,
     {
@@ -123,8 +347,9 @@ export class WorkspaceCompressor {
   >();
 
   /**
-   * Incrementally parses a workspace into AST records (re-using cached AST metadata
-   * and cached SymbolGraph whenever no file `mtimeMs` has changed).
+   * Incrementally parses a workspace into AST records (re-using cached AST metadata,
+   * deduplicating exact mirror copies across nested migration/packaging folders,
+   * and caching SymbolGraph whenever no file `mtimeMs` has changed).
    */
   public async indexWorkspace(
     workspacePath: string,
@@ -142,7 +367,6 @@ export class WorkspaceCompressor {
 
     const fileEntries = collectWorkspaceSourceFiles(absRoot, maxFiles);
 
-    // Fast O(F) mtime fingerprint check: reuse SymbolGraph immediately if zero files changed
     let sumMtime = 0;
     for (let i = 0; i < fileEntries.length; i++) {
       sumMtime += fileEntries[i].mtimeMs;
@@ -154,11 +378,21 @@ export class WorkspaceCompressor {
     }
 
     const parsedFiles: ParsedFileRecord[] = [];
+    const seenContentHashes = new Set<string>();
 
     for (const entry of fileEntries) {
       const cached = this.fileCache.get(entry.absPath);
-      if (cached && cached.mtimeMs === entry.mtimeMs) {
-        parsedFiles.push(cached);
+      if (cached && cached.record.mtimeMs === entry.mtimeMs) {
+        if (seenContentHashes.has(cached.contentHash)) {
+          continue;
+        }
+        seenContentHashes.add(cached.contentHash);
+        // Ensure relPath reflects current workspace root query
+        const rec =
+          cached.record.relPath === entry.relPath
+            ? cached.record
+            : { ...cached.record, relPath: entry.relPath };
+        parsedFiles.push(rec);
         continue;
       }
 
@@ -172,6 +406,11 @@ export class WorkspaceCompressor {
         continue;
       }
 
+      const contentHash = crypto
+        .createHash('sha1')
+        .update(source.replace(/\r\n/g, '\n'))
+        .digest('hex');
+
       const parsed = await parseSourceFile({
         source,
         relPath: entry.relPath,
@@ -180,7 +419,14 @@ export class WorkspaceCompressor {
         mtimeMs: entry.mtimeMs,
       });
 
-      this.fileCache.set(entry.absPath, parsed);
+      this.fileCache.set(entry.absPath, { record: parsed, contentHash });
+
+      // Content-hash mirror deduplication: since BFS visits canonical `src/` and `scripts/` first,
+      // identical mirror copies inside nested folders (e.g. `project/src/...`) are skipped cleanly!
+      if (seenContentHashes.has(contentHash)) {
+        continue;
+      }
+      seenContentHashes.add(contentHash);
       parsedFiles.push(parsed);
     }
 
@@ -220,11 +466,10 @@ export class WorkspaceCompressor {
     const { allocations } = rankAndPackSymbolsWithPPR({
       graph,
       query: options.query,
-      tokenBudget: Math.round(tokenBudget * 0.9), // reserve ~10% headroom for file headers & collapsed import comments
+      tokenBudget: Math.round(tokenBudget * 0.9),
       entryFiles: options.entryFiles,
     });
 
-    // Group symbol allocations by file and order files by cumulative PPR importance
     const fileMap = new Map<string, ParsedFileRecord>();
     for (const f of files) fileMap.set(f.relPath, f);
 
@@ -267,9 +512,7 @@ export class WorkspaceCompressor {
       const chunk = renderCompressedFile(fileRec, fidelityMap);
       const chunkTokens = estimateTokens(chunk);
 
-      // Enforce hard tokenBudget ceiling (always allow at least the #1 top-ranked file)
       if (renderedChunks.length > 0 && compressedTokens + chunkTokens > tokenBudget * 1.06) {
-        // Try downgrading any `full` allocations in this file to `skeleton` so it still fits
         const skelOnlyMap = new Map<string, 'full' | 'skeleton'>();
         for (const a of group.list) skelOnlyMap.set(a.symbol.id, 'skeleton');
         const skelChunk = renderCompressedFile(fileRec, skelOnlyMap);
@@ -348,10 +591,6 @@ export class WorkspaceCompressor {
     };
   }
 
-  /**
-   * Dehydrates a single source file into its Tree-sitter AST skeleton, optionally keeping
-   * named focal methods/functions intact.
-   */
   public async skeletonizeFile(
     filePath: string,
     keepFullSymbols: string[] = []
@@ -400,10 +639,6 @@ export class WorkspaceCompressor {
     };
   }
 
-  /**
-   * Queries 1-hop incoming callers and outgoing callees/type dependencies of a symbol
-   * across the entire workspace AST dependency graph.
-   */
   public async inspectSymbolNeighborhood(options: {
     workspacePath: string;
     symbolName: string;

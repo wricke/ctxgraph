@@ -48,7 +48,11 @@ export interface ParsedFileRecord {
   mtimeMs: number;
   source: string;
   rawTokens: number;
+  /** Brief top-of-file module docstring summary if present */
+  moduleDoc?: string;
   importsSummary: string;
+  /** Lowercased identifier & module tokens explicitly imported by this file (for cross-file scope resolution) */
+  importedTokens?: string[];
   importSpan?: { startIndex: number; endIndex: number };
   symbols: CodeSymbolNode[];
 }

@@ -1,6 +1,6 @@
 {
   "name": "ctxgraph",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Local-first Tree-sitter AST Call-Graph Context Compressor (Personalized PageRank) & Conflict-Resolving Hybrid Memory Graph MCP Server for AI Coding Agents.",
   "keywords": [
     "mcp",

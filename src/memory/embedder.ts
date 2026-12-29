@@ -48,6 +48,14 @@ const CONCEPT_SYNSETS: Array<{ conceptId: string; triggers: RegExp }> = [
     conceptId: '__concept_package_mgr__',
     triggers: /\b(?:npm|pnpm|yarn|bun|cargo|pip|uv)\b|包管理|依赖安装/i,
   },
+  {
+    conceptId: '__concept_pipeline_flow__',
+    triggers: /\b(?:pipeline|workflow|orchestrator|stage|runner|main|entrypoint|execute|step)\b|执行链路|调用链|主流程|流程|入口|管线|调度/i,
+  },
+  {
+    conceptId: '__concept_ml_train_infer__',
+    triggers: /\b(?:train|trainer|corrector|calibrator|infer|inference|decode|ocr|engine|evaluate|corpus)\b|训练|推理|校准|纠错|识别|评估|语料/i,
+  },
 ];
 
 // Fast 32-bit FNV-1a with two independent seeds for Signed Random Projection (Weinberger et al. Feature Hashing)

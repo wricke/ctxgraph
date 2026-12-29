@@ -58,6 +58,9 @@ export function renderCompressedFile(
   const lines: string[] = [];
 
   lines.push(`${cmt} === File: ${file.relPath} (${file.language}) ===`);
+  if (file.moduleDoc) {
+    lines.push(`${cmt} [Module]: ${file.moduleDoc}`);
+  }
   if (file.importsSummary) {
     lines.push(`${cmt} ${file.importsSummary}`);
   }

@@ -15,6 +15,9 @@ export interface DependencyEdge {
 
 export interface SymbolGraph {
   symbols: CodeSymbolNode[];
+  fileModuleDocs: Map<string, string>;
+  fileSymbolCounts: Map<string, number>;
+  fileCrossEdgesCount: Map<string, number>;
   edges: DependencyEdge[];
   outgoing: Map<string, Array<{ targetIndex: number; weight: number }>>;
   incoming: Map<string, string[]>;
@@ -22,15 +25,15 @@ export interface SymbolGraph {
   tokenPostings: Map<string, number[]>;
 }
 
-/**
- * Ubiquitous OOP/builder boilerplate method names that appear on hundreds of unrelated classes.
- * Linking these globally across unrelated packages creates false hub noise in PageRank;
- * we restrict them to same-file references only.
- */
 const UBIQUITOUS_MEMBER_NAMES = new Set([
   'toString',
   'hashCode',
   'equals',
+  'to_dict',
+  'from_dict',
+  'to_json',
+  'from_json',
+  'model_dump',
   'clone',
   'close',
   'builder',
@@ -81,19 +84,53 @@ const UBIQUITOUS_MEMBER_NAMES = new Set([
 ]);
 
 /**
+ * Detects broad architectural / execution-flow / pipeline overview queries
+ * (e.g. "帮我梳理执行链路", "trace execution flow", "project architecture overview").
+ */
+const OVERVIEW_FLOW_QUERY_RE =
+  /执行链路|调用链|主流程|整体流程|核心流程|全流程|架构|结构梳理|工作流|入口|怎么跑|如何运行|\b(?:pipeline|workflow|execution\s+flow|call\s+chain|architecture|overview|entrypoint|entry\s+point|main\s+flow|how\s+it\s+works)\b/i;
+
+const TEST_QUERY_RE = /\b(?:tests?|vitest|jest|pytest|junit|mock|spec)\b|测试|单测/i;
+
+const NUMBERED_STAGE_FILE_RE = /(?:^|\/)\d{1,2}_[a-z0-9_-]+\.[a-z]+$/i;
+const ENTRYPOINT_FILE_RE =
+  /(?:^|\/)(?:main|cli|app|server|index|pipeline|runner|workflow|orchestrator|engine|bootstrap)\.[a-z]+$/i;
+const ENTRYPOINT_SYMBOL_RE =
+  /^(?:main|__main__|run|run_[a-z0-9_]+|execute|execute_[a-z0-9_]+|pipeline|orchestrate|train|infer|evaluate|start|bootstrap|cli)$/i;
+const TEST_FILE_RE =
+  /(?:^|\/)(?:tests?|__tests__|specs?)\/|(?:\.|_)(?:test|spec)\.[a-z]+$|(?:^|\/)test_[a-z0-9_]+\.py$/i;
+const LOW_SIGNAL_LEAF_FILE_RE =
+  /(?:^|\/)(?:__init__|constants?|utils?|helpers?|common|exceptions?|errors?)\.[a-z]+$/i;
+
+/**
  * Constructs a cross-file directed weighted symbol dependency graph G = (V, E)
  * with package-locality disambiguation for overloaded names and an inverted token index.
  */
 export function buildSymbolDependencyGraph(files: ParsedFileRecord[]): SymbolGraph {
   const symbols: CodeSymbolNode[] = [];
+  const fileModuleDocs = new Map<string, string>();
+  const fileSymbolCounts = new Map<string, number>();
+  const fileCrossEdgesCount = new Map<string, number>();
+  const fileImportedSets = new Map<string, Set<string>>();
+
   for (const f of files) {
+    if (f.moduleDoc) {
+      fileModuleDocs.set(f.relPath, f.moduleDoc);
+    }
+    fileSymbolCounts.set(f.relPath, Math.max(1, f.symbols.length));
+    fileCrossEdgesCount.set(f.relPath, 0);
+    fileImportedSets.set(f.relPath, new Set(f.importedTokens ?? []));
     for (const s of f.symbols) {
       symbols.push(s);
     }
   }
 
   const symbolDirs = symbols.map((s) => path.posix.dirname(s.filePath));
+  const symbolFileStems = symbols.map((s) =>
+    path.posix.basename(s.filePath, path.posix.extname(s.filePath)).toLowerCase()
+  );
   const nameToIndices = new Map<string, number[]>();
+  const fileLocalNames = new Map<string, Set<string>>();
   const tokenPostings = new Map<string, number[]>();
 
   symbols.forEach((sym, idx) => {
@@ -101,11 +138,18 @@ export function buildSymbolDependencyGraph(files: ParsedFileRecord[]): SymbolGra
       const list = nameToIndices.get(sym.name);
       if (list) list.push(idx);
       else nameToIndices.set(sym.name, [idx]);
+
+      let fSet = fileLocalNames.get(sym.filePath);
+      if (!fSet) {
+        fSet = new Set<string>();
+        fileLocalNames.set(sym.filePath, fSet);
+      }
+      fSet.add(sym.name);
     }
 
-    // Build inverted index over symbol qualified name + file path + signature
+    const modDoc = fileModuleDocs.get(sym.filePath) ?? '';
     const toks = splitIdentifierAndCjkTokens(
-      `${sym.qualifiedName} ${sym.filePath} ${sym.signature}`
+      `${sym.qualifiedName} ${sym.filePath} ${modDoc} ${sym.signature}`
     );
     for (const t of toks) {
       const pList = tokenPostings.get(t);
@@ -116,28 +160,30 @@ export function buildSymbolDependencyGraph(files: ParsedFileRecord[]): SymbolGra
 
   const edges: DependencyEdge[] = [];
   const outgoing = new Map<string, Array<{ targetIndex: number; weight: number }>>();
+  const reverseCoupling = new Map<number, Array<{ callerIndex: number; weight: number }>>();
   const incoming = new Map<string, string[]>();
 
   symbols.forEach((sym, srcIdx) => {
     const outList: Array<{ targetIndex: number; weight: number }> = [];
     const seenTargets = new Set<number>();
     const srcDir = symbolDirs[srcIdx];
+    const localDefinedInFile = fileLocalNames.get(sym.filePath);
 
     for (const refName of sym.references) {
       const allTargets = nameToIndices.get(refName);
       if (!allTargets) continue;
 
       const isUbiquitous = UBIQUITOUS_MEMBER_NAMES.has(refName);
+      const isShadowedLocally = localDefinedInFile?.has(refName) ?? false;
       let candidateTargets = allTargets;
 
-      if (isUbiquitous) {
-        // Only link ubiquitous boilerplate names within the exact same file
+      // Lexical scoping invariant: if `refName` is defined locally in the same file (or is ubiquitous),
+      // resolve within the same file instead of linking to unrelated sibling scripts with same helper name!
+      if (isUbiquitous || isShadowedLocally) {
         candidateTargets = allTargets.filter(
           (idx) => symbols[idx].filePath === sym.filePath
         );
       } else if (allTargets.length > 12) {
-        // High-overload name across large monorepo: only link within same file or same package/directory
-        // (never link to arbitrary alphabetical cross-package collisions!)
         candidateTargets = allTargets.filter(
           (idx) =>
             symbols[idx].filePath === sym.filePath || symbolDirs[idx] === srcDir
@@ -148,23 +194,71 @@ export function buildSymbolDependencyGraph(files: ParsedFileRecord[]): SymbolGra
 
       const ambiguityPenalty = 1 / Math.sqrt(candidateTargets.length);
       const inSignature = sym.signature.includes(refName);
+      const srcImports = fileImportedSets.get(sym.filePath);
+      const refLower = refName.toLowerCase();
 
       for (const tgtIdx of candidateTargets) {
         if (tgtIdx === srcIdx || seenTargets.has(tgtIdx)) continue;
-        seenTargets.add(tgtIdx);
 
         const tgt = symbols[tgtIdx];
-        const sameFileBoost =
-          tgt.filePath === sym.filePath
-            ? 1.45
-            : symbolDirs[tgtIdx] === srcDir
-            ? 1.15
-            : 1.0;
+        const isCrossFile = tgt.filePath !== sym.filePath;
+
+        // Compiler Import-Scope Gate for cross-file edges:
+        // In Python/TS/TSX/JS/Rust (and cross-package Java/Go), File A can only reference a symbol in File B
+        // if File A explicitly imported the symbol name, its enclosing class/struct, or File B's module stem!
+        if (isCrossFile) {
+          const sharesJavaOrGoPackage =
+            (sym.language === 'java' || sym.language === 'go') &&
+            symbolDirs[tgtIdx] === srcDir;
+
+          if (!sharesJavaOrGoPackage && srcImports) {
+            const tgtStem = symbolFileStems[tgtIdx];
+            const importedDirectly = srcImports.has(refLower);
+            const importedParent =
+              tgt.parentName !== undefined &&
+              srcImports.has(tgt.parentName.toLowerCase());
+            const importedModuleStem =
+              tgtStem.length >= 3 &&
+              tgtStem !== 'index' &&
+              tgtStem !== '__init__' &&
+              tgtStem !== 'utils' &&
+              tgtStem !== 'common' &&
+              srcImports.has(tgtStem);
+
+            if (!importedDirectly && !importedParent && !importedModuleStem) {
+              continue;
+            }
+          }
+        }
+
+        seenTargets.add(tgtIdx);
+        // Cross-file architectural calls carry significantly higher structural signal
+        // than intra-file local helper calls (which otherwise trap PageRank inside isolated multi-helper scripts)
+        const localityFactor = isCrossFile
+          ? symbolDirs[tgtIdx] === srcDir
+            ? 1.65
+            : 1.45
+          : 0.45;
         const baseWeight = inSignature ? 2.6 : 1.5;
-        const weight = baseWeight * sameFileBoost * ambiguityPenalty;
+        const weight = baseWeight * localityFactor * ambiguityPenalty;
 
         outList.push({ targetIndex: tgtIdx, weight });
         edges.push({ fromId: sym.id, toId: tgt.id, weight });
+
+        if (isCrossFile) {
+          fileCrossEdgesCount.set(
+            sym.filePath,
+            (fileCrossEdgesCount.get(sym.filePath) ?? 0) + 1
+          );
+          fileCrossEdgesCount.set(
+            tgt.filePath,
+            (fileCrossEdgesCount.get(tgt.filePath) ?? 0) + 1
+          );
+          const rev = reverseCoupling.get(tgtIdx);
+          const revEdge = { callerIndex: srcIdx, weight: weight * 0.42 };
+          if (rev) rev.push(revEdge);
+          else reverseCoupling.set(tgtIdx, [revEdge]);
+        }
 
         const inc = incoming.get(tgt.id);
         if (inc) inc.push(sym.id);
@@ -172,7 +266,6 @@ export function buildSymbolDependencyGraph(files: ParsedFileRecord[]): SymbolGra
       }
     }
 
-    // Structural child -> enclosing parent link
     if (sym.parentName) {
       const parentCands = (nameToIndices.get(sym.parentName) ?? []).filter(
         (idx) => symbols[idx].filePath === sym.filePath && idx !== srcIdx
@@ -189,13 +282,91 @@ export function buildSymbolDependencyGraph(files: ParsedFileRecord[]): SymbolGra
     outgoing.set(sym.id, outList);
   });
 
-  return { symbols, edges, outgoing, incoming, tokenPostings };
+  // Merge cross-file reverse coupling edges into `outgoing` transition list for PageRank flow conservation
+  symbols.forEach((sym, idx) => {
+    const revList = reverseCoupling.get(idx);
+    if (!revList || revList.length === 0) return;
+    const outList = outgoing.get(sym.id) ?? [];
+    const existing = new Set(outList.map((e) => e.targetIndex));
+    for (const rEdge of revList) {
+      if (!existing.has(rEdge.callerIndex)) {
+        existing.add(rEdge.callerIndex);
+        outList.push({ targetIndex: rEdge.callerIndex, weight: rEdge.weight });
+      }
+    }
+    outgoing.set(sym.id, outList);
+  });
+
+  return {
+    symbols,
+    fileModuleDocs,
+    fileSymbolCounts,
+    fileCrossEdgesCount,
+    edges,
+    outgoing,
+    incoming,
+    tokenPostings,
+  };
+}
+
+/**
+ * Computes Structural Architectural Spine Prior for symbols:
+ * Identifies pipeline stages (`01_*.py`, `02_*.py`), entrypoint files (`main`, `cli`, `pipeline`),
+ * orchestrator functions, and core domain schemas, normalized by file symbol density so
+ * isolated 40-helper standalone scripts never drown out modular 1-function pipeline entrypoints.
+ */
+function computeArchitecturalSpinePrior(
+  graph: SymbolGraph,
+  idx: number,
+  queryAsksForTests: boolean,
+  repoHasCrossFileEdges: boolean
+): number {
+  const sym = graph.symbols[idx];
+  const fp = sym.filePath;
+
+  let prior = 0.25;
+
+  if (NUMBERED_STAGE_FILE_RE.test(fp)) {
+    prior += 6.5;
+  } else if (ENTRYPOINT_FILE_RE.test(fp)) {
+    prior += 4.2;
+  } else if (/^(?:src|app|core|pkg|cmd|internal)\//i.test(fp)) {
+    prior += 1.8;
+  } else if (/^scripts\//i.test(fp)) {
+    prior += 0.8;
+  }
+
+  if (ENTRYPOINT_SYMBOL_RE.test(sym.name)) {
+    prior += 3.5;
+  }
+
+  const fileCrossDeg = graph.fileCrossEdgesCount.get(fp) ?? 0;
+  const outDeg = (graph.outgoing.get(sym.id) ?? []).length;
+  const inDeg = (graph.incoming.get(sym.id) ?? []).length;
+  prior += Math.min(8, outDeg) * 0.55 + Math.min(8, inDeg) * 0.5;
+
+  // Normalize by sqrt(symbols in file) so a 35-function standalone drawing script doesn't get 35x file mass
+  const symCountInFile = graph.fileSymbolCounts.get(fp) ?? 1;
+  prior /= Math.pow(symCountInFile, 0.45);
+
+  // Dampen completely isolated single-file islands (0 cross-file imports/callers, e.g. one-off plotting scripts)
+  if (repoHasCrossFileEdges && fileCrossDeg === 0) {
+    prior *= 0.12;
+  }
+
+  if (!queryAsksForTests && TEST_FILE_RE.test(fp)) {
+    prior *= 0.15;
+  } else if (LOW_SIGNAL_LEAF_FILE_RE.test(fp) && inDeg <= 1) {
+    prior *= 0.45;
+  }
+
+  return prior;
 }
 
 /**
  * Computes query-seeded Personalized PageRank (alpha = 0.85, 22 power iterations)
- * with inverted-index fast seed scoring and probability-conserving dangling-node redistribution,
- * then solves a two-tier (`full` implementation vs `skeleton` contract) token-budget allocation.
+ * with architectural spine seeding for overview/pipeline queries and probability-conserving
+ * dangling-node redistribution, then solves a two-tier (`full` vs `skeleton`) token-budget allocation.
  */
 export function rankAndPackSymbolsWithPPR(options: {
   graph: SymbolGraph;
@@ -218,20 +389,19 @@ export function rankAndPackSymbolsWithPPR(options: {
   const iterations = options.iterations ?? 22;
   const queryTokens = splitIdentifierAndCjkTokens(query);
   const queryVec = computeSemanticVector(query);
+  const isOverviewQuery = OVERVIEW_FLOW_QUERY_RE.test(query);
+  const queryAsksForTests = TEST_QUERY_RE.test(query);
   const entrySet = new Set(
     (options.entryFiles ?? []).map((f) => f.replace(/\\/g, '/').toLowerCase())
   );
 
-  // 1. Fast Seed Scoring via Inverted Token Postings + Top-Candidate Semantic Reranking
+  // 1. Seed Scoring: Lexical IDF Postings + Architectural Spine Prior + Semantic Vector Boost
   const rawSeeds = new Float64Array(N);
-  rawSeeds.fill(1e-5);
-
   const candidateIndices = new Set<number>();
 
   for (const qt of queryTokens) {
     const postings = graph.tokenPostings.get(qt);
     if (!postings) continue;
-    // IDF weighting: rare domain identifiers carry much stronger teleportation signal than common words
     const idf = Math.log(1 + N / (1 + postings.length));
     for (let k = 0; k < postings.length; k++) {
       const idx = postings[k];
@@ -242,6 +412,37 @@ export function rankAndPackSymbolsWithPPR(options: {
     }
   }
 
+  // Adaptive Structural Spine Prior:
+  // Full strength when user asks an execution-flow/architecture overview query OR has sparse lexical matches;
+  // gentle tie-breaker (0.08x) when user targets specific symbol names.
+  const repoHasCrossFileEdges = Array.from(graph.fileCrossEdgesCount.values()).some(
+    (cnt) => cnt > 0
+  );
+  const sparseLexicalMatch = candidateIndices.size < Math.min(5, Math.ceil(N * 0.02));
+  const spineWeight = isOverviewQuery ? 2.8 : sparseLexicalMatch ? 1.8 : 0.08;
+
+  for (let i = 0; i < N; i++) {
+    const fp = graph.symbols[i].filePath;
+    const spine = computeArchitecturalSpinePrior(
+      graph,
+      i,
+      queryAsksForTests,
+      repoHasCrossFileEdges
+    );
+    // During overview queries, dampen accidental Chinese doc/comment word hits inside isolated non-connected scripts
+    if (
+      isOverviewQuery &&
+      repoHasCrossFileEdges &&
+      (graph.fileCrossEdgesCount.get(fp) ?? 0) === 0
+    ) {
+      rawSeeds[i] *= 0.15;
+    }
+    rawSeeds[i] += spine * spineWeight + 1e-5;
+    if (!queryAsksForTests && TEST_FILE_RE.test(fp)) {
+      rawSeeds[i] *= 0.25;
+    }
+  }
+
   if (entrySet.size > 0) {
     for (let i = 0; i < N; i++) {
       const normFile = graph.symbols[i].filePath.replace(/\\/g, '/').toLowerCase();
@@ -249,25 +450,25 @@ export function rankAndPackSymbolsWithPPR(options: {
         entrySet.has(normFile) ||
         Array.from(entrySet).some((ef) => normFile.endsWith(ef))
       ) {
-        rawSeeds[i] += 12.0;
+        rawSeeds[i] += 14.0;
         candidateIndices.add(i);
       }
     }
   }
 
-  // Apply 384-dim semantic vector cosine boost on top 400 lexical candidates (or all symbols if N <= 600)
   const semanticPool =
     N <= 600
       ? Array.from({ length: N }, (_, i) => i)
-      : Array.from(candidateIndices)
+      : Array.from({ length: N }, (_, i) => i)
           .sort((a, b) => rawSeeds[b] - rawSeeds[a])
-          .slice(0, 400);
+          .slice(0, 450);
 
   for (const idx of semanticPool) {
     const sym = graph.symbols[idx];
-    const symVec = computeSemanticVector(`${sym.qualifiedName} ${sym.signature}`);
+    const modDoc = graph.fileModuleDocs.get(sym.filePath) ?? '';
+    const symVec = computeSemanticVector(`${sym.qualifiedName} ${modDoc} ${sym.signature}`);
     const vecSim = Math.max(0, cosineSimilarity(queryVec, symVec));
-    rawSeeds[idx] += vecSim * 3.0;
+    rawSeeds[idx] += vecSim * 3.2;
   }
 
   let seedSum = 0;
@@ -278,7 +479,6 @@ export function rankAndPackSymbolsWithPPR(options: {
     p[i] = rawSeeds[i] / seedSum;
   }
 
-  // Precompute row-stochastic outgoing transition arrays
   const outEdges: Array<Array<{ targetIndex: number; prob: number }>> = new Array(N);
   const isDangling = new Uint8Array(N);
 
@@ -370,7 +570,9 @@ export function rankAndPackSymbolsWithPPR(options: {
     usedTokens += skelCost;
   }
 
-  // Pass B: Upgrade top focal leaf symbols from `skeleton` -> `full` implementation body
+  // Pass B: Upgrade focal leaf symbols from `skeleton` -> `full` implementation body.
+  // For overview/execution-flow queries, cap per-symbol upgrade size so no single giant script
+  // monopolizes the budget and starves multi-stage pipeline visibility!
   const focalRanked = Array.from(selectedMap.keys())
     .filter((idx) => {
       const sym = graph.symbols[idx];
@@ -379,7 +581,10 @@ export function rankAndPackSymbolsWithPPR(options: {
     .sort((a, b) => r[b] * 0.7 + p[b] * 0.3 - (r[a] * 0.7 + p[a] * 0.3));
 
   const tailIndices = Array.from(selectedMap.keys()).reverse();
-  const maxFullShare = Math.round(tokenBudget * 0.62);
+  const maxFullShare = Math.round(tokenBudget * (isOverviewQuery ? 0.48 : 0.62));
+  const maxSingleSymbolDelta = Math.round(
+    tokenBudget * (isOverviewQuery ? 0.2 : 0.48)
+  );
   let fullUpgradeTokens = 0;
 
   for (const focalIdx of focalRanked) {
@@ -391,6 +596,7 @@ export function rankAndPackSymbolsWithPPR(options: {
       alloc.fidelity = 'full';
       continue;
     }
+    if (delta > maxSingleSymbolDelta) continue;
     if (fullUpgradeTokens + delta > maxFullShare) continue;
 
     while (usedTokens + delta > tokenBudget && tailIndices.length > 0) {

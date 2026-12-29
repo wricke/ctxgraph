@@ -340,4 +340,77 @@ describe('CtxGraph Conflict-Resolving Temporal Memory Graph & Hybrid RRF Recall'
     expect(server).toBeDefined();
     memoryDb.close();
   });
+
+  it('prunes nested custom Python virtualenvs, outputs/, dot-dirs, and mirror copies while tracing Chinese pipeline queries', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ctxgraph-venv-bfs-'));
+    try {
+      // 1. Polluting vendored virtualenv inside outputs/stage7j/paddle_env/Lib/site-packages
+      const sitePkgDir = path.join(
+        tmpDir,
+        'outputs',
+        'stage7j',
+        'paddle_env',
+        'Lib',
+        'site-packages',
+        'baidubce'
+      );
+      fs.mkdirSync(sitePkgDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpDir, 'outputs', 'stage7j', 'paddle_env', 'pyvenv.cfg'),
+        'home = C:\\Python311\n'
+      );
+      fs.writeFileSync(
+        path.join(sitePkgDir, 'utils.py'),
+        'def parse_bce_headers(h: dict) -> str:\n    return str(h)\n'
+      );
+
+      // Also test a top-level custom-named venv (`my_custom_py` with `pyvenv.cfg` directly at root!)
+      const customVenv = path.join(tmpDir, 'custom_runtime');
+      fs.mkdirSync(path.join(customVenv, 'httpx'), { recursive: true });
+      fs.writeFileSync(path.join(customVenv, 'pyvenv.cfg'), 'version = 3.11\n');
+      fs.writeFileSync(
+        path.join(customVenv, 'httpx', '_urls.py'),
+        'class URL:\n    def normalize(self) -> str:\n        return ""\n'
+      );
+
+      // Hidden dot-directory pollution
+      fs.mkdirSync(path.join(tmpDir, '.chart-data-abc'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpDir, '.chart-data-abc', 'plot.py'),
+        'def render_chart():\n    pass\n'
+      );
+
+      // 2. Real first-party pipeline under scripts/ + src/
+      fs.mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, 'scripts'), { recursive: true });
+
+      const enginePy = `"""Core OCR engine runner and calibrator."""\nclass OcrCalibrator:\n    def calibrate_confidence(self, raw_score: float) -> float:\n        return min(1.0, max(0.0, raw_score * 0.92))\n`;
+      const step01Py = `"""Step 1: Run OCR pipeline entrypoint."""\nfrom src.calibrator import OcrCalibrator\n\ndef main() -> None:\n    cal = OcrCalibrator()\n    print(cal.calibrate_confidence(0.85))\n`;
+
+      fs.writeFileSync(path.join(tmpDir, 'src', 'calibrator.py'), enginePy);
+      fs.writeFileSync(path.join(tmpDir, 'scripts', '01_run_pipeline.py'), step01Py);
+
+      // 3. Exact mirror copy inside `project/src/calibrator.py` -> must be deduplicated!
+      fs.mkdirSync(path.join(tmpDir, 'project', 'src'), { recursive: true });
+      fs.writeFileSync(path.join(tmpDir, 'project', 'src', 'calibrator.py'), enginePy);
+
+      const compressor = new WorkspaceCompressor();
+      const report = await compressor.compressContext({
+        workspacePath: tmpDir,
+        query: '帮我梳理执行链路',
+        tokenBudget: 1200,
+      });
+
+      // Only the 2 unique first-party files should be indexed (0 vendored files, 0 dot-dir files, 0 duplicate mirrors)
+      expect(report.filesScanned).toBe(2);
+      expect(report.compressedContext).not.toContain('baidubce');
+      expect(report.compressedContext).not.toContain('httpx');
+      expect(report.compressedContext).not.toContain('project/src/calibrator.py');
+      expect(report.compressedContext).toContain('scripts/01_run_pipeline.py');
+      expect(report.compressedContext).toContain('src/calibrator.py');
+      expect(report.compressedContext).toContain('Step 1: Run OCR pipeline entrypoint.');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

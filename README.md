@@ -57,7 +57,8 @@ Supports **`Java`**, **`TypeScript`**, **`TSX`**, **`JavaScript`**, **`Python`**
 - Preserves **`FULL`** verbatim source for top focal methods while dehydrating outer 1-hop/2-hop dependencies into valid AST signatures (`{ /* ... [AST skeleton: 48 lines hidden] */ }`) and collapsing verbose import blocks into 1-line summaries.
 
 ### 2. Personalized PageRank ($\alpha = 0.85$) + Two-Tier Token-Budget Knapsack
-- Constructs a cross-file directed weighted symbol graph $G = (V, E)$ with package-locality disambiguation for overloaded names.
+- **Zero-Config Workspace Hygiene (`v0.1.1`)**: Priority-tiered Breadth-First Search (BFS) crawler with $O(1)$ structural probes automatically prunes custom-named Python virtualenvs (`pyvenv.cfg`, `conda-meta`, `Lib/site-packages`), HuggingFace/PyTorch weight dumps (`*.safetensors`, `pytorch_model.bin`), `.gitignore` rules, build/output artifacts, and SHA-1 duplicate migration mirrors—guaranteeing `src/` and `scripts/` are never starved.
+- **Compiler Import-Scoped Graph $G = (V, E)$**: Enforces explicit `import / from / use` scope gates and same-file lexical shadowing to eliminate false cross-file collisions across standalone scripts, while damping isolated 0-cross-edge islands during architectural overview queries.
 - Computes IDF-weighted + 384-dim semantic seed vector $\mathbf{p}$ and runs 22 power iterations with dangling-node mass conservation:
   $$\mathbf{r}^{(t+1)} = (1 - \alpha)\mathbf{p} + \alpha \left( \mathbf{W}^\top \mathbf{r}^{(t)} + d^{(t)} \mathbf{p} \right)$$
 - Recalls critical **2-hop downstream dependencies even when they share zero lexical overlap** with the user's query, then upgrades top focal leaf nodes to `FULL` fidelity inside `tokenBudget`.
