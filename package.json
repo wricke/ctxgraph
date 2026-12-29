@@ -1,0 +1,68 @@
+{
+  "name": "ctxgraph",
+  "version": "0.1.0",
+  "description": "Local-first Tree-sitter AST Call-Graph Context Compressor (Personalized PageRank) & Conflict-Resolving Hybrid Memory Graph MCP Server for AI Coding Agents.",
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "context-compression",
+    "tree-sitter",
+    "ast",
+    "pagerank",
+    "ai-memory",
+    "bm25",
+    "rrf",
+    "sqlite-fts5",
+    "claude-code",
+    "cursor",
+    "antigravity"
+  ],
+  "license": "MIT",
+  "author": "wricke",
+  "homepage": "https://github.com/wricke/ctxgraph#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wricke/ctxgraph.git"
+  },
+  "bugs": {
+    "url": "https://github.com/wricke/ctxgraph/issues"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "ctxgraph": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "serve": "node --no-warnings dist/cli.js serve",
+    "bench": "node --no-warnings dist/cli.js bench"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "tree-sitter-wasms": "0.1.13",
+    "web-tree-sitter": "0.20.8",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.6.3",
+    "vitest": "^2.1.8"
+  }
+}
