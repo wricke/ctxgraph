@@ -210,6 +210,154 @@ const REF_IDENTIFIER_TYPES = [
   'property_identifier',
 ];
 
+const LOOP_NODE_TYPES = [
+  'for_statement',
+  'for_in_statement',
+  'enhanced_for_statement',
+  'while_statement',
+  'for_expression',
+  'loop_expression',
+];
+
+const CALL_NODE_TYPES = [
+  'call',
+  'call_expression',
+  'method_invocation',
+];
+
+const TRIVIAL_CALL_NAMES = new Set([
+  'print',
+  'println',
+  'printf',
+  'len',
+  'str',
+  'int',
+  'float',
+  'bool',
+  'list',
+  'dict',
+  'set',
+  'tuple',
+  'range',
+  'enumerate',
+  'zip',
+  'min',
+  'max',
+  'sum',
+  'abs',
+  'round',
+  'append',
+  'extend',
+  'get',
+  'items',
+  'keys',
+  'values',
+  'join',
+  'split',
+  'strip',
+  'replace',
+  'format',
+  'push',
+  'pop',
+  'map',
+  'filter',
+  'reduce',
+  'forEach',
+  'slice',
+  'log',
+  'info',
+  'debug',
+  'warn',
+  'error',
+  'Path',
+  'isinstance',
+  'getattr',
+  'setattr',
+  'hasattr',
+  'super',
+]);
+
+/**
+ * Statically extracts a compact ~8-12 token execution profile from a collapsible AST body:
+ * surfaces compute/IO side-effect classes (GPU/DL, CPU/num, subproc, net/HTTP, DB/SQL, file-IO),
+ * loop counts, and key internal domain calls so skeletonized functions never hide cost/side-effects.
+ */
+function extractAstBodyProfile(bodyNode: SyntaxNode | null, selfName: string): string | undefined {
+  if (!bodyNode) return undefined;
+  const text = bodyNode.text;
+  if (text.length < 24) return undefined;
+
+  const tags: string[] = [];
+  const hasGpuDl =
+    /\b(?:torch|cuda|safetensors|peft|lora|qlora|vllm|transformers|AutoModel|AutoProcessor|Qwen2_5_VL|backward|optimizer\.step|no_grad|inference_mode|generate)\b/.test(
+      text
+    );
+  if (hasGpuDl) {
+    tags.push('GPU/DL');
+  } else if (/\b(?:np\.|numpy|scipy|linalg|sklearn|irls|isotonic|fista)\b/i.test(text)) {
+    tags.push('CPU/num');
+  }
+
+  if (/\b(?:subprocess|Popen|execSync|execFile|spawn|ProcessBuilder|Command::new)\b/.test(text)) {
+    tags.push('subproc');
+  }
+  if (/\b(?:fetch|axios|httpx|requests\.|aiohttp|HttpClient|grpc|WebSocket)\b/.test(text)) {
+    tags.push('net/HTTP');
+  }
+  if (/\b(?:SELECT\s+\S+\s+FROM|INSERT\s+INTO|UPDATE\s+\S+\s+SET)\b/.test(text) || /\b(?:sqlite|DatabaseSync|jdbc|prisma|sqlalchemy)\b/i.test(text)) {
+    tags.push('DB/SQL');
+  }
+  if (
+    /\b(?:read_jsonl|write_jsonl|open\(|readFileSync|writeFileSync|json\.load|json\.dump|yaml\.safe_load|parquet|read_csv|to_csv)\b/.test(
+      text
+    )
+  ) {
+    tags.push('file-IO');
+  }
+  if (
+    /\b(?:ThreadPoolExecutor|ProcessPoolExecutor|asyncio\.gather|Promise\.all|CompletableFuture|tokio::spawn)\b/.test(
+      text
+    )
+  ) {
+    tags.push('parallel');
+  }
+
+  const loops = bodyNode.descendantsOfType(LOOP_NODE_TYPES).length;
+  if (loops > 0) {
+    tags.push(`loops:${loops}`);
+  }
+
+  const callNodes = bodyNode.descendantsOfType(CALL_NODE_TYPES);
+  const keyCalls: string[] = [];
+  const seenCalls = new Set<string>();
+
+  for (let i = 0; i < callNodes.length && keyCalls.length < 4; i++) {
+    const fnNode =
+      callNodes[i].childForFieldName('function') ??
+      callNodes[i].childForFieldName('name') ??
+      callNodes[i].firstNamedChild;
+    if (!fnNode) continue;
+    const rawFn = fnNode.text.trim();
+    // Extract trailing method/function identifier (`self.engine.run_batch` -> `run_batch`)
+    const leaf = rawFn.split(/[.::]/).pop()?.trim() ?? '';
+    if (
+      leaf.length >= 3 &&
+      leaf !== selfName &&
+      !TRIVIAL_CALL_NAMES.has(leaf) &&
+      /^[A-Za-z_][A-Za-z0-9_]*$/.test(leaf) &&
+      !seenCalls.has(leaf)
+    ) {
+      seenCalls.add(leaf);
+      keyCalls.push(leaf);
+    }
+  }
+
+  const parts: string[] = [];
+  if (tags.length > 0) parts.push(tags.join(','));
+  if (keyCalls.length > 0) parts.push(`calls: ${keyCalls.join(', ')}`);
+  return parts.length > 0 ? parts.join(' | ') : undefined;
+}
+
 function extractOutgoingReferences(node: SyntaxNode, selfName: string): string[] {
   const descendants = node.descendantsOfType(REF_IDENTIFIER_TYPES);
   const refs = new Set<string>();
@@ -261,17 +409,20 @@ function extractImportsSummary(
     const rawImp = source.slice(imp.startIndex, imp.endIndex);
     const words = rawImp.match(/[A-Za-z0-9_]+/g) ?? [];
     for (const w of words) {
-      const lw = w.toLowerCase();
       if (
-        lw.length >= 2 &&
-        lw !== 'import' &&
-        lw !== 'from' &&
-        lw !== 'use' &&
-        lw !== 'as' &&
-        lw !== 'static' &&
-        lw !== 'type'
+        w.length >= 2 &&
+        w !== 'import' &&
+        w !== 'from' &&
+        w !== 'use' &&
+        w !== 'as' &&
+        w !== 'static' &&
+        w !== 'type' &&
+        w !== 'pathlib' &&
+        w !== 'Path' &&
+        w !== 'typing'
       ) {
-        importedTokenSet.add(lw);
+        // Preserve exact case for symbol matching (`Path` != `path`), plus module stem token
+        importedTokenSet.add(w);
       }
     }
   }
@@ -651,7 +802,30 @@ function collectSymbolsFromAst(
         }
       }
     }
-      // 8. Python top-level `if __name__ == "__main__":` entrypoint block (for scripts without `def main`)
+    // 8. Top-level Python `UPPER_SNAKE_CASE = ...` architectural guard/constant assignments
+    if (language === 'python' && t === 'expression_statement') {
+      const assign = inner.firstNamedChild;
+      if (assign && assign.type === 'assignment') {
+        const left = assign.childForFieldName('left');
+        if (
+          left &&
+          left.type === 'identifier' &&
+          /^[A-Z][A-Z0-9_]{2,}$/.test(left.text) &&
+          outer.endPosition.row - outer.startPosition.row <= 10
+        ) {
+          pushSymbol({
+            kind: 'type',
+            name: left.text,
+            outerNode: outer,
+            bodyNode: null,
+            docComment: extractLeadingDocComment(outer),
+          });
+          continue;
+        }
+      }
+    }
+
+    // 9. Python top-level `if __name__ == "__main__":` entrypoint block (for scripts without `def main`)
     if (
       language === 'python' &&
       t === 'if_statement' &&
@@ -731,6 +905,10 @@ export async function parseSourceFile(options: {
       }
 
       const signature = normalizeHeaderSignature(headerSlice, item.docComment);
+      const bodyProfile =
+        bodyStartIndex !== undefined && (item.kind === 'function' || item.kind === 'method')
+          ? extractAstBodyProfile(item.bodyNode, item.name)
+          : undefined;
       const references = extractOutgoingReferences(item.outerNode, item.name);
       const fullSource = source.slice(startIndex, endIndex);
       const tokenCostFull = estimateTokens(fullSource);
@@ -750,6 +928,7 @@ export async function parseSourceFile(options: {
         bodyStartIndex,
         bodyEndIndex,
         signature,
+        bodyProfile,
         references,
         tokenCostFull,
         tokenCostSkeleton: 0,

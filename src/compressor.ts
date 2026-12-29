@@ -111,6 +111,218 @@ const TIER2_SECONDARY_DIRS = new Set([
 ]);
 
 const MAX_FILE_BYTES = 512 * 1024; // 512 KB
+const CONFIG_QUERY_TRIGGER_RE =
+  /执行链路|调用链|主流程|整体流程|核心流程|全流程|架构|配置|路径|重跑|参数|环境|入口|怎么跑|如何运行|\b(?:pipeline|workflow|execution\s+flow|architecture|overview|config|configuration|yaml|toml|paths?|settings?|rerun|setup|entrypoint)\b/i;
+
+/**
+ * Builds a 2-line Temporal Mainline Evolution banner across connected architecture files
+ * so downstream LLMs never confuse older baseline scripts with the newest active mainline.
+ */
+function buildWorkspaceTimelineBanner(
+  files: ParsedFileRecord[],
+  graph: SymbolGraph
+): string {
+  const hasCross = Array.from(graph.fileCrossEdgesCount.values()).some((c) => c > 0);
+  const connected = files.filter(
+    (f) =>
+      f.mtimeMs > 946684800000 &&
+      (!hasCross || (graph.fileCrossEdgesCount.get(f.relPath) ?? 0) > 0)
+  );
+  if (connected.length < 3) return '';
+
+  let minMs = Infinity;
+  let maxMs = -Infinity;
+  for (const f of connected) {
+    if (f.mtimeMs < minMs) minMs = f.mtimeMs;
+    if (f.mtimeMs > maxMs) maxMs = f.mtimeMs;
+  }
+  // Only emit timeline banner when repo spans >= 2 days of distinct history
+  if (maxMs - minMs < 2 * 86_400_000) return '';
+
+  const minDate = new Date(minMs).toISOString().slice(0, 10);
+  const maxDate = new Date(maxMs).toISOString().slice(0, 10);
+
+  const recentMainline = [...connected]
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    .slice(0, 5)
+    .map((f) => `${f.relPath} (${new Date(f.mtimeMs).toISOString().slice(0, 10)})`);
+
+  const earliestBaseline = [...connected]
+    .filter((f) => /^(?:scripts|src|app)\//i.test(f.relPath))
+    .sort((a, b) => a.mtimeMs - b.mtimeMs)
+    .slice(0, 3)
+    .map((f) => `${f.relPath} (${new Date(f.mtimeMs).toISOString().slice(0, 10)})`);
+
+  return [
+    `# [Workspace Evolution Timeline]: Active span ${minDate} -> ${maxDate}`,
+    `#   Latest active connected mainline: ${recentMainline.join(', ')}`,
+    earliestBaseline.length > 0
+      ? `#   Earlier baseline modules: ${earliestBaseline.join(', ')}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+/**
+ * Extracts a compact, comment-stripped snapshot of active declarative configuration files
+ * (`configs/*.yaml`, `config/*.yml`, `src/main/resources/application.yml`, `pyproject.toml`)
+ * referenced by the codebase so LLMs read true runtime defaults/paths instead of guessing from docstrings.
+ */
+function collectDeclarativeConfigDigest(options: {
+  absRoot: string;
+  query: string;
+  files: ParsedFileRecord[];
+  maxConfigTokens: number;
+}): { digest: string; tokens: number } {
+  const { absRoot, query, files, maxConfigTokens } = options;
+  if (maxConfigTokens < 80) return { digest: '', tokens: 0 };
+
+  let statRoot: fs.Stats;
+  try {
+    statRoot = fs.statSync(absRoot);
+  } catch {
+    return { digest: '', tokens: 0 };
+  }
+  if (!statRoot.isDirectory()) return { digest: '', tokens: 0 };
+
+  const candidateDirs = ['', 'configs', 'config', 'conf', 'src/main/resources'];
+  const configFiles: Array<{ relPath: string; absPath: string }> = [];
+
+  for (const sub of candidateDirs) {
+    const dir = sub ? path.join(absRoot, sub) : absRoot;
+    if (!fs.existsSync(dir)) continue;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (!ent.isFile()) continue;
+      const lower = ent.name.toLowerCase();
+      const isRoot = sub === '';
+      // At workspace root, only pick explicit runtime configs (skip CI/lock/linter noise)
+      const validConfig = isRoot
+        ? /^(?:config|settings|paths|pipeline|application)\.(?:ya?ml|toml)$/i.test(lower)
+        : /\.(?:ya?ml|toml)$/i.test(lower) && !/lock|lint|prettier|docker/i.test(lower);
+      if (!validConfig) continue;
+
+      const full = path.join(dir, ent.name);
+      try {
+        const st = fs.statSync(full);
+        if (st.size > 0 && st.size <= 24 * 1024) {
+          const rel = sub ? `${sub}/${ent.name}` : ent.name;
+          configFiles.push({ relPath: rel, absPath: full });
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  if (configFiles.length === 0) return { digest: '', tokens: 0 };
+
+  // Check if query asks for architecture/config/pipeline OR code explicitly references these config files
+  const allCodeText = files.map((f) => f.source).join('\n');
+  const queryWantsConfigs = CONFIG_QUERY_TRIGGER_RE.test(query);
+
+  const scoredConfigs = configFiles
+    .map((cf) => {
+      const base = path.posix.basename(cf.relPath);
+      const stem = base.replace(/\.(?:ya?ml|toml)$/i, '');
+      let score = 0;
+      if (allCodeText.includes(base)) score += 6;
+      else if (allCodeText.includes(stem)) score += 2;
+      if (query.toLowerCase().includes(stem.toLowerCase())) score += 8;
+      if (/paths?|application|settings/i.test(stem)) score += 4.5;
+      else if (/policy|confidence|engine|pipeline/i.test(stem)) score += 3.5;
+      return { ...cf, score };
+    })
+    .filter((cf) => queryWantsConfigs || cf.score >= 6)
+    .sort((a, b) => b.score - a.score || a.relPath.localeCompare(b.relPath));
+
+  if (scoredConfigs.length === 0) return { digest: '', tokens: 0 };
+
+  const blocks: string[] = ['# === Active Runtime Configs (Condensed Grounding) ==='];
+  let used = estimateTokens(blocks[0]);
+  // Fair per-file token share so top 3-4 configs (paths, policy, engines) all fit side-by-side!
+  const targetCount = Math.min(3, scoredConfigs.length);
+  const perFileCap = Math.max(
+    160,
+    Math.floor((maxConfigTokens - used) / Math.max(1, targetCount))
+  );
+
+  for (const cf of scoredConfigs.slice(0, 5)) {
+    if (used >= maxConfigTokens - 40) break;
+    let raw: string;
+    try {
+      raw = fs.readFileSync(cf.absPath, 'utf8');
+    } catch {
+      continue;
+    }
+
+    const rawStripped: string[] = [];
+    for (const rawLine of raw.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const noInlineComment = rawLine.replace(/\s+#[^"']*$/, '').trimEnd();
+      if (noInlineComment.trim()) {
+        rawStripped.push(noInlineComment);
+      }
+    }
+    if (rawStripped.length === 0) continue;
+
+    // Compact consecutive YAML scalar list items (`- "foo"`) onto a single inline `[foo, bar, ...]` line
+    // to save ~65% list indentation tokens without losing a single config item!
+    const condensedLines: string[] = [];
+    let i = 0;
+    while (i < rawStripped.length) {
+      const m = rawStripped[i].match(/^(\s*)-\s+([^:[\]{}]+)$/);
+      if (m) {
+        const indent = m[1];
+        const items: string[] = [m[2].trim().replace(/^["']|["']$/g, '')];
+        let j = i + 1;
+        while (j < rawStripped.length) {
+          const mj = rawStripped[j].match(/^(\s*)-\s+([^:[\]{}]+)$/);
+          if (!mj || mj[1] !== indent) break;
+          items.push(mj[2].trim().replace(/^["']|["']$/g, ''));
+          j++;
+        }
+        if (items.length >= 2) {
+          condensedLines.push(`${indent}[${items.join(', ')}]`);
+          i = j;
+          continue;
+        }
+      }
+      condensedLines.push(rawStripped[i]);
+      i++;
+    }
+
+    const fileBudget = Math.min(perFileCap, maxConfigTokens - used);
+    const pickedLines: string[] = [`# --- Config: ${cf.relPath} ---`];
+    let fileCost = estimateTokens(pickedLines[0]);
+
+    for (const l of condensedLines) {
+      const lc = estimateTokens(l);
+      if (fileCost + lc > fileBudget) {
+        pickedLines.push('  # ...');
+        break;
+      }
+      pickedLines.push(l);
+      fileCost += lc;
+    }
+
+    if (pickedLines.length > 2) {
+      blocks.push(pickedLines.join('\n'));
+      used += fileCost;
+    }
+  }
+
+  if (blocks.length <= 1) return { digest: '', tokens: 0 };
+  const digest = blocks.join('\n') + '\n';
+  return { digest, tokens: estimateTokens(digest) };
+}
 
 export interface WorkspaceFileEntry {
   absPath: string;
@@ -463,10 +675,30 @@ export class WorkspaceCompressor {
 
     const rawWorkspaceTokens = files.reduce((acc, f) => acc + f.rawTokens, 0);
 
+    // Reserve optional grounding budget for active declarative configs + workspace evolution timeline
+    const timelineBanner = CONFIG_QUERY_TRIGGER_RE.test(options.query)
+      ? buildWorkspaceTimelineBanner(files, graph)
+      : '';
+    const timelineTokens = timelineBanner ? estimateTokens(timelineBanner) : 0;
+
+    const { digest: configDigest, tokens: configTokens } =
+      collectDeclarativeConfigDigest({
+        absRoot: absWorkspace,
+        query: options.query,
+        files,
+        maxConfigTokens: Math.min(650, Math.round(tokenBudget * 0.21)),
+      });
+
+    const reservedPrefixTokens = timelineTokens + configTokens;
+    const codeSymbolBudget = Math.max(
+      200,
+      Math.round((tokenBudget - reservedPrefixTokens) * 0.9)
+    );
+
     const { allocations } = rankAndPackSymbolsWithPPR({
       graph,
       query: options.query,
-      tokenBudget: Math.round(tokenBudget * 0.9),
+      tokenBudget: codeSymbolBudget,
       entryFiles: options.entryFiles,
     });
 
@@ -495,10 +727,17 @@ export class WorkspaceCompressor {
 
     const renderedChunks: string[] = [];
     let touchedFilesRawTokens = 0;
-    let compressedTokens = 0;
+    let compressedTokens = reservedPrefixTokens;
     let fullSymbolsCount = 0;
     let skeletonSymbolsCount = 0;
     const includedAllocations: RankedSymbolAllocation[] = [];
+
+    if (timelineBanner) {
+      renderedChunks.push(timelineBanner);
+    }
+    if (configDigest) {
+      renderedChunks.push(configDigest.trimEnd());
+    }
 
     for (const [relPath, group] of orderedFiles) {
       const fileRec = fileMap.get(relPath);

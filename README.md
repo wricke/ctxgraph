@@ -51,14 +51,16 @@ Measured locally on an enterprise Java/TypeScript repository (**2,500 source fil
 
 ## Core Technical Pillars
 
-### 1. Multi-Language Tree-sitter WASM AST Skeletonizer
+### 1. Multi-Language Tree-sitter WASM AST Skeletonizer (`v0.2.0` Body Micro-Telemetry)
 Supports **`Java`**, **`TypeScript`**, **`TSX`**, **`JavaScript`**, **`Python`**, **`Go`**, and **`Rust`**:
-- Extracts classes, records, interfaces, structs, traits, enums, methods, functions, decorators/annotations, leading Javadocs/docstrings, and outgoing call/type identifier references.
-- Preserves **`FULL`** verbatim source for top focal methods while dehydrating outer 1-hop/2-hop dependencies into valid AST signatures (`{ /* ... [AST skeleton: 48 lines hidden] */ }`) and collapsing verbose import blocks into 1-line summaries.
+- Extracts classes, records, interfaces, structs, traits, enums, methods, functions, top-level `UPPER_SNAKE_CASE` architectural constants, decorators/annotations, leading Javadocs/docstrings, and outgoing call/type identifier references.
+- **Static AST Body Micro-Telemetry (`v0.2.0`)**: Instead of blind `{ /* ... */ }` placeholders that hide computational cost and side effects, CtxGraph statically inspects collapsed syntax subtrees to annotate compute/IO tags, loop counts, and key domain calls in ~10 tokens:
+  `... # [AST skeleton: 166L | GPU/DL,file-IO,loops:2 | calls: create_engine, generate_vcd, write_jsonl]` vs `... # [AST skeleton: 12L | CPU/num | calls: fit_platt]`.
 
-### 2. Personalized PageRank ($\alpha = 0.85$) + Two-Tier Token-Budget Knapsack
-- **Zero-Config Workspace Hygiene (`v0.1.1`)**: Priority-tiered Breadth-First Search (BFS) crawler with $O(1)$ structural probes automatically prunes custom-named Python virtualenvs (`pyvenv.cfg`, `conda-meta`, `Lib/site-packages`), HuggingFace/PyTorch weight dumps (`*.safetensors`, `pytorch_model.bin`), `.gitignore` rules, build/output artifacts, and SHA-1 duplicate migration mirrors—guaranteeing `src/` and `scripts/` are never starved.
-- **Compiler Import-Scoped Graph $G = (V, E)$**: Enforces explicit `import / from / use` scope gates and same-file lexical shadowing to eliminate false cross-file collisions across standalone scripts, while damping isolated 0-cross-edge islands during architectural overview queries.
+### 2. Personalized PageRank ($\alpha = 0.85$) + Temporal Mainline & Declarative Config Grounding
+- **Zero-Config Workspace Hygiene**: Priority-tiered Breadth-First Search (BFS) crawler with $O(1)$ structural probes automatically prunes custom-named Python virtualenvs (`pyvenv.cfg`, `conda-meta`, `Lib/site-packages`), HuggingFace/PyTorch weight dumps (`*.safetensors`, `pytorch_model.bin`), `.gitignore` rules, build/output artifacts, and SHA-1 duplicate migration mirrors—guaranteeing `src/` and `scripts/` are never starved.
+- **Compiler Import-Scoped Graph & Temporal Mainline Evolution (`v0.2.0`)**: Enforces case-sensitive `import / from / use` scope gates and same-file lexical shadowing, annotates per-file modification dates (`modified: YYYY-MM-DD`), emits a `# [Workspace Evolution Timeline]` header, and boosts recently modified *connected* architecture drivers so LLMs never confuse legacy baselines with the active mainline.
+- **Code-Linked Declarative Config Grounding (`v0.2.0`)**: Automatically condenses active YAML/TOML runtime configs (`configs/*.yaml`, `application.yml`, etc.) referenced by code (folding multi-line scalar lists inline) so LLMs see true active defaults and environment paths instead of guessing from code comments.
 - Computes IDF-weighted + 384-dim semantic seed vector $\mathbf{p}$ and runs 22 power iterations with dangling-node mass conservation:
   $$\mathbf{r}^{(t+1)} = (1 - \alpha)\mathbf{p} + \alpha \left( \mathbf{W}^\top \mathbf{r}^{(t)} + d^{(t)} \mathbf{p} \right)$$
 - Recalls critical **2-hop downstream dependencies even when they share zero lexical overlap** with the user's query, then upgrades top focal leaf nodes to `FULL` fidelity inside `tokenBudget`.

@@ -29,7 +29,7 @@ export function createCtxGraphServer(options?: { dbPath?: string }): {
 
   const server = new McpServer({
     name: 'ctxgraph',
-    version: '0.1.1',
+    version: '0.2.0',
   });
 
   // 1. AST + Personalized PageRank Multi-File Context Compression

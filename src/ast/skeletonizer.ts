@@ -20,6 +20,7 @@ function indentBlock(text: string, spaces: number): string {
 export function formatSymbolSkeleton(sym: CodeSymbolNode, indentSpaces = 0): string {
   const hiddenLines = Math.max(0, sym.endLine - sym.startLine);
   const sig = sym.signature.trim();
+  const profileSuffix = sym.bodyProfile ? ` | ${sym.bodyProfile}` : '';
 
   if (sym.language === 'python') {
     const cleanSig = sig.endsWith(':') ? sig : `${sig}:`;
@@ -28,7 +29,7 @@ export function formatSymbolSkeleton(sym: CodeSymbolNode, indentSpaces = 0): str
     if (hiddenLines <= 1 && sym.bodyStartIndex === undefined) {
       return header;
     }
-    return `${header}\n${bodyPad}...  # [AST skeleton: ${Math.max(1, hiddenLines)} lines hidden]`;
+    return `${header}\n${bodyPad}...  # [AST skeleton: ${Math.max(1, hiddenLines)}L${profileSuffix}]`;
   }
 
   // Type aliases or interface method signatures without an implementation block
@@ -40,7 +41,7 @@ export function formatSymbolSkeleton(sym: CodeSymbolNode, indentSpaces = 0): str
   const cleanSig = sig.replace(/\{\s*$/, '').trim();
   const rendered =
     hiddenLines > 0
-      ? `${cleanSig} { /* ... [AST skeleton: ${hiddenLines} lines hidden] */ }`
+      ? `${cleanSig} { /* [AST skeleton: ${hiddenLines}L${profileSuffix}] */ }`
       : `${cleanSig} {}`;
 
   return indentSpaces > 0 ? indentBlock(rendered, indentSpaces) : rendered;
@@ -56,8 +57,12 @@ export function renderCompressedFile(
 ): string {
   const cmt = commentPrefix(file.language);
   const lines: string[] = [];
+  const modDate =
+    file.mtimeMs && file.mtimeMs > 946684800000
+      ? ` | modified: ${new Date(file.mtimeMs).toISOString().slice(0, 10)}`
+      : '';
 
-  lines.push(`${cmt} === File: ${file.relPath} (${file.language}) ===`);
+  lines.push(`${cmt} === File: ${file.relPath} (${file.language}${modDate}) ===`);
   if (file.moduleDoc) {
     lines.push(`${cmt} [Module]: ${file.moduleDoc}`);
   }

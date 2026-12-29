@@ -35,6 +35,8 @@ export interface CodeSymbolNode {
   bodyEndIndex?: number;
   /** Clean declaration signature (+ brief leading doc comment if present) */
   signature: string;
+  /** Compact static AST telemetry of the hidden body (compute/IO tags, loop count, key calls) */
+  bodyProfile?: string;
   /** Outgoing identifier/type names referenced inside this symbol */
   references: string[];
   tokenCostFull: number;

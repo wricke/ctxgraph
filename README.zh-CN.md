@@ -42,12 +42,13 @@
 
 ## 三大核心算法模块
 
-1. **7 语言 Tree-sitter WASM AST 骨架脱水引擎**（`Java`、`TypeScript`、`TSX`、`JavaScript`、`Python`、`Go`、`Rust`）
-   - 精准解析真实语法树，提取类、接口、结构体、Trait、方法、函数签名、Javadoc/Docstring 与跨符号引用。
-   - 对焦点符号保留 **100% 源码（`FULL`）**，对 1-hop / 2-hop 上下游依赖自动折叠方法体实现，仅保留类型签名契约（`{ /* ... [AST skeleton: N lines hidden] */ }`）。
-2. **跨文件依赖图个性化 PageRank ($\alpha = 0.85$) + 双层预算装箱**
-   - **零配置工程抗噪索引（`v0.1.1`）**：采用分层优先级广度遍历（Priority-Tiered BFS）与 $O(1)$ 结构探针，自动秒级剪枝任意自定义命名的 Python/Conda 虚拟环境（`pyvenv.cfg`、`conda-meta`、`site-packages`）、大模型权重目录（`*.safetensors`）、实验产物目录与 `.gitignore` 忽略项，并通过 SHA-1 内容哈希自动去重嵌套镜像目录，确保 `src/` 与 `scripts/` 永不被外围依赖饿死。
-   - **编译器级 `import` 作用域门控依赖图 $G=(V,E)$**：强制校验跨文件 `import / from / use` 作用域与同文件词法遮蔽，彻底杜绝同名局部辅助函数产生的假跨文件边，支持宏观“执行链路/整体架构”主干种子提取，并顺着调用链精准召回**零字面词重合**的 2-hop 核心依赖。
+1. **7 语言 Tree-sitter WASM AST 骨架脱水引擎 + 方法体算力微画像（`v0.2.0`）**
+   - 支持 `Java`、`TypeScript`、`TSX`、`JavaScript`、`Python`、`Go`、`Rust`：提取类、接口、结构体、Trait、方法、函数、顶层大写架构守卫常量、Javadoc/Docstring 与跨符号引用。
+   - **静态方法体微画像（Body Micro-Telemetry）**：折叠非焦点方法体时不再变成黑盒，而是静态扫描语法树自动标注算力/副作用标签、循环重数与关键内部调用（例如 `# [AST skeleton: 166L | GPU/DL,file-IO,loops:2 | calls: ...]` vs `CPU/num`），杜绝大模型估错算力开销。
+2. **跨文件依赖图个性化 PageRank ($\alpha = 0.85$) + 演进时间轴与配置联动（`v0.2.0`）**
+   - **零配置工程抗噪索引**：采用分层优先级广度遍历（Priority-Tiered BFS）与 $O(1)$ 结构探针，自动秒级剪枝任意自定义命名的 Python/Conda 虚拟环境（`pyvenv.cfg`、`conda-meta`、`site-packages`）、大模型权重目录（`*.safetensors`）、实验产物目录与 `.gitignore` 忽略项，并通过 SHA-1 内容哈希自动去重嵌套镜像目录。
+   - **连通架构演进时间轴（Temporal Mainline Evolution）**：基于严格区分大小写的 `import / from / use` 作用域门控建图，自动输出仓库活跃时间跨度与最新连通主线脚本（`Latest active connected mainline`），防止大模型将早期历史基线误判为当前主线。
+   - **声明式配置浓缩锚点（Declarative Config Grounding）**：自动提取被代码引用的 `configs/*.yaml` / `application.yml` / `*.toml` 核心键值并内联折叠长列表，让大模型直接读取真实生效的默认参数与环境路径。
 3. **冲突自消解时序记忆图谱 + 混合 RRF 检索引擎**
    - **架构冲突自动覆写（Auto-Superseding）**：通过架构槽位识别 + 极性反转检测（`允许外键` $\to$ `严禁外键`）+ 开放域非对称词项覆盖率检测（`Quartz` $\to$ `废弃 Quartz 迁移至 XXL-JOB`），自动将旧记忆标记为 `superseded` 并在 `memory_edges` 记录演进血缘。
    - **Reciprocal Rank Fusion ($k=60$) $\times$ 艾宾浩斯时间衰减**：融合驼峰/中文单双字预分词的 SQLite FTS5 `bm25()` 与 `384` 维双语架构概念签名随机投影向量。

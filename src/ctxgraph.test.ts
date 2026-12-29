@@ -78,9 +78,10 @@ public class OrderOrchestrator {
 
     const fullSkeleton = renderFullFileSkeleton(parsed);
     const skelTokens = estimateTokens(fullSkeleton);
-    expect(skelTokens).toBeLessThan(parsed.rawTokens * 0.55);
+    expect(skelTokens).toBeLessThan(parsed.rawTokens * 0.6);
     expect(fullSkeleton).toContain('public Receipt executeCheckout(OrderRequest req, PaymentContext ctx)');
     expect(fullSkeleton).toContain('[AST skeleton:');
+    expect(fullSkeleton).toContain('calls:');
     expect(fullSkeleton).not.toContain('WELCOME10');
 
     // Selective preservation keeps `computeDiscount` body while keeping `executeCheckout` as skeleton
@@ -116,7 +117,8 @@ class ReActPlanner:
     const pySkel = renderFullFileSkeleton(pyParsed);
     expect(pySkel).toContain('@staticmethod');
     expect(pySkel).toContain('def build_prompt(goal: str, tools: List[ToolSpec]) -> str:');
-    expect(pySkel).not.toContain('render_json_schema');
+    expect(pySkel).toContain('loops:1 | calls: render_json_schema');
+    expect(pySkel).not.toContain('Goal: {goal}');
 
     const rustSource = `
 use std::sync::Arc;
@@ -394,6 +396,13 @@ describe('CtxGraph Conflict-Resolving Temporal Memory Graph & Hybrid RRF Recall'
       fs.mkdirSync(path.join(tmpDir, 'project', 'src'), { recursive: true });
       fs.writeFileSync(path.join(tmpDir, 'project', 'src', 'calibrator.py'), enginePy);
 
+      // 4. Declarative runtime config under `configs/policy.yaml` referenced by code
+      fs.mkdirSync(path.join(tmpDir, 'configs'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpDir, 'configs', 'policy.yaml'),
+        '# Comment to strip\ncalibration_method: "platt"\ntrain_python: "envs/ocr3090_train/python.exe"\n'
+      );
+
       const compressor = new WorkspaceCompressor();
       const report = await compressor.compressContext({
         workspacePath: tmpDir,
@@ -409,6 +418,8 @@ describe('CtxGraph Conflict-Resolving Temporal Memory Graph & Hybrid RRF Recall'
       expect(report.compressedContext).toContain('scripts/01_run_pipeline.py');
       expect(report.compressedContext).toContain('src/calibrator.py');
       expect(report.compressedContext).toContain('Step 1: Run OCR pipeline entrypoint.');
+      expect(report.compressedContext).toContain('calibration_method: "platt"');
+      expect(report.compressedContext).toContain('ocr3090_train/python.exe');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

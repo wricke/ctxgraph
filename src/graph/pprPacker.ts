@@ -16,6 +16,7 @@ export interface DependencyEdge {
 export interface SymbolGraph {
   symbols: CodeSymbolNode[];
   fileModuleDocs: Map<string, string>;
+  fileMtimes: Map<string, number>;
   fileSymbolCounts: Map<string, number>;
   fileCrossEdgesCount: Map<string, number>;
   edges: DependencyEdge[];
@@ -63,6 +64,9 @@ const UBIQUITOUS_MEMBER_NAMES = new Set([
   'name',
   'type',
   'value',
+  'path',
+  'root',
+  'config',
   'key',
   'data',
   'text',
@@ -92,9 +96,10 @@ const OVERVIEW_FLOW_QUERY_RE =
 
 const TEST_QUERY_RE = /\b(?:tests?|vitest|jest|pytest|junit|mock|spec)\b|测试|单测/i;
 
-const NUMBERED_STAGE_FILE_RE = /(?:^|\/)\d{1,2}_[a-z0-9_-]+\.[a-z]+$/i;
+const DRIVER_OR_STAGE_FILE_RE =
+  /(?:^|\/)(?:\d{1,2}_[a-z0-9_-]+|(?:run|benchmark|eval|train|infer|pipeline)_[a-z0-9_-]+)\.[a-z]+$/i;
 const ENTRYPOINT_FILE_RE =
-  /(?:^|\/)(?:main|cli|app|server|index|pipeline|runner|workflow|orchestrator|engine|bootstrap)\.[a-z]+$/i;
+  /(?:^|\/)(?:main|cli|app|server|index|pipeline|runner|workflow|orchestrator|engine|bootstrap|guard|[a-z0-9_]*_guard)\.[a-z]+$/i;
 const ENTRYPOINT_SYMBOL_RE =
   /^(?:main|__main__|run|run_[a-z0-9_]+|execute|execute_[a-z0-9_]+|pipeline|orchestrate|train|infer|evaluate|start|bootstrap|cli)$/i;
 const TEST_FILE_RE =
@@ -109,6 +114,7 @@ const LOW_SIGNAL_LEAF_FILE_RE =
 export function buildSymbolDependencyGraph(files: ParsedFileRecord[]): SymbolGraph {
   const symbols: CodeSymbolNode[] = [];
   const fileModuleDocs = new Map<string, string>();
+  const fileMtimes = new Map<string, number>();
   const fileSymbolCounts = new Map<string, number>();
   const fileCrossEdgesCount = new Map<string, number>();
   const fileImportedSets = new Map<string, Set<string>>();
@@ -117,6 +123,7 @@ export function buildSymbolDependencyGraph(files: ParsedFileRecord[]): SymbolGra
     if (f.moduleDoc) {
       fileModuleDocs.set(f.relPath, f.moduleDoc);
     }
+    fileMtimes.set(f.relPath, f.mtimeMs);
     fileSymbolCounts.set(f.relPath, Math.max(1, f.symbols.length));
     fileCrossEdgesCount.set(f.relPath, 0);
     fileImportedSets.set(f.relPath, new Set(f.importedTokens ?? []));
@@ -127,7 +134,7 @@ export function buildSymbolDependencyGraph(files: ParsedFileRecord[]): SymbolGra
 
   const symbolDirs = symbols.map((s) => path.posix.dirname(s.filePath));
   const symbolFileStems = symbols.map((s) =>
-    path.posix.basename(s.filePath, path.posix.extname(s.filePath)).toLowerCase()
+    path.posix.basename(s.filePath, path.posix.extname(s.filePath))
   );
   const nameToIndices = new Map<string, number[]>();
   const fileLocalNames = new Map<string, Set<string>>();
@@ -195,7 +202,6 @@ export function buildSymbolDependencyGraph(files: ParsedFileRecord[]): SymbolGra
       const ambiguityPenalty = 1 / Math.sqrt(candidateTargets.length);
       const inSignature = sym.signature.includes(refName);
       const srcImports = fileImportedSets.get(sym.filePath);
-      const refLower = refName.toLowerCase();
 
       for (const tgtIdx of candidateTargets) {
         if (tgtIdx === srcIdx || seenTargets.has(tgtIdx)) continue;
@@ -203,9 +209,7 @@ export function buildSymbolDependencyGraph(files: ParsedFileRecord[]): SymbolGra
         const tgt = symbols[tgtIdx];
         const isCrossFile = tgt.filePath !== sym.filePath;
 
-        // Compiler Import-Scope Gate for cross-file edges:
-        // In Python/TS/TSX/JS/Rust (and cross-package Java/Go), File A can only reference a symbol in File B
-        // if File A explicitly imported the symbol name, its enclosing class/struct, or File B's module stem!
+        // Compiler Import-Scope Gate for cross-file edges (Case-Sensitive on Symbol/Class Names!):
         if (isCrossFile) {
           const sharesJavaOrGoPackage =
             (sym.language === 'java' || sym.language === 'go') &&
@@ -213,16 +217,16 @@ export function buildSymbolDependencyGraph(files: ParsedFileRecord[]): SymbolGra
 
           if (!sharesJavaOrGoPackage && srcImports) {
             const tgtStem = symbolFileStems[tgtIdx];
-            const importedDirectly = srcImports.has(refLower);
+            const importedDirectly = srcImports.has(refName);
             const importedParent =
-              tgt.parentName !== undefined &&
-              srcImports.has(tgt.parentName.toLowerCase());
+              tgt.parentName !== undefined && srcImports.has(tgt.parentName);
             const importedModuleStem =
               tgtStem.length >= 3 &&
               tgtStem !== 'index' &&
               tgtStem !== '__init__' &&
               tgtStem !== 'utils' &&
               tgtStem !== 'common' &&
+              tgtStem !== 'config' &&
               srcImports.has(tgtStem);
 
             if (!importedDirectly && !importedParent && !importedModuleStem) {
@@ -300,6 +304,7 @@ export function buildSymbolDependencyGraph(files: ParsedFileRecord[]): SymbolGra
   return {
     symbols,
     fileModuleDocs,
+    fileMtimes,
     fileSymbolCounts,
     fileCrossEdgesCount,
     edges,
@@ -311,33 +316,34 @@ export function buildSymbolDependencyGraph(files: ParsedFileRecord[]): SymbolGra
 
 /**
  * Computes Structural Architectural Spine Prior for symbols:
- * Identifies pipeline stages (`01_*.py`, `02_*.py`), entrypoint files (`main`, `cli`, `pipeline`),
- * orchestrator functions, and core domain schemas, normalized by file symbol density so
- * isolated 40-helper standalone scripts never drown out modular 1-function pipeline entrypoints.
+ * Identifies both named active drivers (`run_*`, `benchmark_*`) and numbered stages (`01_*`),
+ * entrypoint/guard modules, and cross-file orchestrators, modulated by workspace-relative temporal
+ * recency (`mtime`) on connected files so active mainlines naturally outrank older legacy baselines.
  */
 function computeArchitecturalSpinePrior(
   graph: SymbolGraph,
   idx: number,
   queryAsksForTests: boolean,
-  repoHasCrossFileEdges: boolean
+  repoHasCrossFileEdges: boolean,
+  mtimeWindow?: { minMs: number; spanMs: number }
 ): number {
   const sym = graph.symbols[idx];
   const fp = sym.filePath;
 
   let prior = 0.25;
 
-  if (NUMBERED_STAGE_FILE_RE.test(fp)) {
-    prior += 6.5;
+  if (DRIVER_OR_STAGE_FILE_RE.test(fp)) {
+    prior += 4.8;
   } else if (ENTRYPOINT_FILE_RE.test(fp)) {
-    prior += 4.2;
+    prior += 4.4;
   } else if (/^(?:src|app|core|pkg|cmd|internal)\//i.test(fp)) {
-    prior += 1.8;
-  } else if (/^scripts\//i.test(fp)) {
-    prior += 0.8;
+    prior += 1.9;
+  } else if (/^(?:scripts|handoff)\//i.test(fp)) {
+    prior += 1.0;
   }
 
   if (ENTRYPOINT_SYMBOL_RE.test(sym.name)) {
-    prior += 3.5;
+    prior += 3.2;
   }
 
   const fileCrossDeg = graph.fileCrossEdgesCount.get(fp) ?? 0;
@@ -345,13 +351,21 @@ function computeArchitecturalSpinePrior(
   const inDeg = (graph.incoming.get(sym.id) ?? []).length;
   prior += Math.min(8, outDeg) * 0.55 + Math.min(8, inDeg) * 0.5;
 
-  // Normalize by sqrt(symbols in file) so a 35-function standalone drawing script doesn't get 35x file mass
   const symCountInFile = graph.fileSymbolCounts.get(fp) ?? 1;
   prior /= Math.pow(symCountInFile, 0.45);
 
-  // Dampen completely isolated single-file islands (0 cross-file imports/callers, e.g. one-off plotting scripts)
   if (repoHasCrossFileEdges && fileCrossDeg === 0) {
     prior *= 0.12;
+  } else if (mtimeWindow && mtimeWindow.spanMs > 86_400_000) {
+    // Smooth temporal recency boost ONLY for connected architecture/driver files
+    // so active mainlines (e.g. latest `run_*` / `benchmark_*` drivers) outrank older baselines!
+    const fileMtime = graph.fileMtimes.get(fp) ?? mtimeWindow.minMs;
+    const recencyNorm = Math.max(
+      0,
+      Math.min(1, (fileMtime - mtimeWindow.minMs) / mtimeWindow.spanMs)
+    );
+    const recencyScale = DRIVER_OR_STAGE_FILE_RE.test(fp) ? 1.35 : 0.75;
+    prior *= 1 + recencyScale * recencyNorm;
   }
 
   if (!queryAsksForTests && TEST_FILE_RE.test(fp)) {
@@ -418,6 +432,23 @@ export function rankAndPackSymbolsWithPPR(options: {
   const repoHasCrossFileEdges = Array.from(graph.fileCrossEdgesCount.values()).some(
     (cnt) => cnt > 0
   );
+
+  // Compute temporal window across connected source files so active mainline evolution is honored
+  let minConnMs = Infinity;
+  let maxConnMs = -Infinity;
+  for (const [fp, mtime] of graph.fileMtimes.entries()) {
+    if (!repoHasCrossFileEdges || (graph.fileCrossEdgesCount.get(fp) ?? 0) > 0) {
+      if (mtime > 946684800000) {
+        if (mtime < minConnMs) minConnMs = mtime;
+        if (mtime > maxConnMs) maxConnMs = mtime;
+      }
+    }
+  }
+  const mtimeWindow =
+    maxConnMs > minConnMs
+      ? { minMs: minConnMs, spanMs: maxConnMs - minConnMs }
+      : undefined;
+
   const sparseLexicalMatch = candidateIndices.size < Math.min(5, Math.ceil(N * 0.02));
   const spineWeight = isOverviewQuery ? 2.8 : sparseLexicalMatch ? 1.8 : 0.08;
 
@@ -427,7 +458,8 @@ export function rankAndPackSymbolsWithPPR(options: {
       graph,
       i,
       queryAsksForTests,
-      repoHasCrossFileEdges
+      repoHasCrossFileEdges,
+      mtimeWindow
     );
     // During overview queries, dampen accidental Chinese doc/comment word hits inside isolated non-connected scripts
     if (

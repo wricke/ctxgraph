@@ -21,7 +21,7 @@ function hasBooleanFlag(args: string[], flags: string[]): boolean {
 
 function printHelp(): void {
   console.log(`
-CtxGraph v0.1.1 — AST Call-Graph Context Compressor (PPR) & Conflict-Resolving Memory Graph MCP
+CtxGraph v0.2.0 — AST Call-Graph Context Compressor (PPR) & Conflict-Resolving Memory Graph MCP
 
 Usage:
   ctxgraph serve [--db <sqlitePath>]
